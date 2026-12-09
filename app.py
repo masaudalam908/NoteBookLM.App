@@ -33,7 +33,7 @@ from google.genai import types
 
 # ----------------------------- Configuration -----------------------------
 APP_TITLE = "StudyPilot AI"
-DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
 EMBED_MODEL = os.getenv("GEMINI_EMBED_MODEL", "gemini-embedding-001")
 CHUNK_CHARS = 1800
 CHUNK_OVERLAP = 250
