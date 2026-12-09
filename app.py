@@ -33,7 +33,7 @@ from google.genai import types
 
 # ----------------------------- Configuration -----------------------------
 APP_TITLE = "StudyPilot AI"
-DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 EMBED_MODEL = os.getenv("GEMINI_EMBED_MODEL", "gemini-embedding-001")
 CHUNK_CHARS = 1800
 CHUNK_OVERLAP = 250
@@ -79,10 +79,36 @@ def split_chunks(text: str, size: int = CHUNK_CHARS, overlap: int = CHUNK_OVERLA
     return chunks
 
 
+def parse_subtitle_file(raw: bytes, suffix: str) -> str:
+    """Extract readable caption text from SRT/VTT subtitle files."""
+    text = raw.decode("utf-8-sig", errors="replace")
+    lines = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.upper() == "WEBVTT" or line.startswith("NOTE"):
+            continue
+        if re.fullmatch(r"\d+", line):
+            continue
+        if re.match(r"^(?:\d{2}:)?\d{2}:\d{2}[,.]\d{3}\s+-->\s+", line):
+            continue
+        if line.startswith(("Kind:", "Language:")):
+            continue
+        line = re.sub(r"<[^>]+>", "", line)
+        line = line.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+        if line:
+            lines.append(line)
+    return clean_text("\n".join(lines))
+
+
 def extract_upload(upload) -> tuple[str, str]:
     name = upload.name
     raw = upload.getvalue()
     suffix = Path(name).suffix.lower()
+    if suffix in (".srt", ".vtt"):
+        text = parse_subtitle_file(raw, suffix)
+        if not text:
+            raise ValueError("No caption text was found in this subtitle file.")
+        return text, name
     if suffix == ".pdf":
         reader = PdfReader(io.BytesIO(raw))
         pages = []
@@ -116,19 +142,34 @@ def fetch_url(url: str) -> tuple[str, str]:
             if not match:
                 raise ValueError("Could not identify the YouTube video ID.")
             video_id = match.group(1)
-            transcript = YouTubeTranscriptApi().fetch(video_id)
+            api = YouTubeTranscriptApi()
+            # youtube-transcript-api changed its public interface across releases.
+            if hasattr(api, "fetch"):
+                transcript = api.fetch(video_id)
+            else:
+                transcript = YouTubeTranscriptApi.get_transcript(video_id)
             text = " ".join(
                 item.text if hasattr(item, "text") else item.get("text", "")
                 for item in transcript
             )
             if not text.strip():
-                raise ValueError("No transcript text was returned.")
+                raise ValueError("YouTube returned an empty transcript.")
             return clean_text(text), f"YouTube: {video_id}"
         except Exception as exc:
-            raise ValueError(
-                "Could not retrieve a YouTube transcript. The video may have captions "
-                "disabled, be private, or block transcript access. Details: " + str(exc)
-            )
+            detail = str(exc)
+            lower = detail.lower()
+            if any(term in lower for term in ("ipblocked", "requestblocked", "blocked", "cloud provider", "too many requests")):
+                reason = ("YouTube is blocking transcript requests from this app's cloud-server IP. "
+                          "This cannot reliably be fixed by changing the Gemini key or reinstalling the package. "
+                          "Paste the transcript below or upload an .srt/.vtt captions file instead.")
+            elif any(term in lower for term in ("transcriptsdisabled", "transcript is disabled", "no transcript")):
+                reason = ("No accessible captions were found for this video. If captions are available in YouTube, "
+                          "download/export them as .srt or .vtt and upload that file, or paste the transcript below.")
+            else:
+                reason = ("Automatic transcript retrieval failed. The video may be private, age-restricted, "
+                          "unavailable, or inaccessible from the hosting server. You can still upload .srt/.vtt "
+                          "captions or paste the transcript manually.")
+            raise ValueError(reason + " Technical details: " + detail[:500])
     try:
         import trafilatura
         downloaded = trafilatura.fetch_url(url)
@@ -316,18 +357,25 @@ with tabs[0]:
     st.subheader("Knowledge sources")
     st.caption(f"Status: {st.session_state.get('source_status', 'No sources added')}")
     st.write("Add multiple PDFs, Word documents, text files, website pages, or YouTube videos with accessible captions.")
-    uploads = st.file_uploader("Upload files", type=["pdf", "docx", "txt", "md", "csv"],
-                               accept_multiple_files=True)
+    uploads = st.file_uploader("Upload files", type=["pdf", "docx", "txt", "md", "csv", "srt", "vtt"],
+                               accept_multiple_files=True,
+                               help="You can also upload YouTube captions as .srt or .vtt files.")
     urls = st.text_area("Website / YouTube links (one URL per line)", height=90,
                         placeholder="https://example.com/article\nhttps://www.youtube.com/watch?v=...")
+    with st.expander("YouTube transcript fallback (use if automatic import is blocked)"):
+        st.caption("If Streamlit Cloud cannot access YouTube captions, paste the transcript text here. It will be indexed like any other source.")
+        manual_video_url = st.text_input("YouTube video URL (optional)", key="manual_video_url")
+        manual_transcript = st.text_area("Paste transcript text", height=160, key="manual_transcript",
+                                         placeholder="Paste the video's transcript here...")
     col1, col2 = st.columns([1, 2])
     with col1:
         replace_sources = st.checkbox("Replace existing sources", value=False)
     with col2:
         st.caption("Scanned/image-only PDFs may need OCR before their text can be indexed.")
 
+    has_manual_transcript = bool(st.session_state.get("manual_transcript", "").strip())
     if st.button("➕ Add sources and build knowledge index", type="primary",
-                 disabled=not (uploads or urls.strip())):
+                 disabled=not (uploads or urls.strip() or has_manual_transcript)):
         if not client:
             st.error("Add your Gemini API key in the sidebar first.")
         else:
@@ -337,6 +385,11 @@ with tabs[0]:
             errors = []
             progress = st.progress(0)
             items = list(uploads or []) + [u.strip() for u in urls.splitlines() if u.strip()]
+            if has_manual_transcript:
+                video_label = st.session_state.get("manual_video_url", "").strip()
+                manual_name = f"YouTube transcript: {video_label}" if video_label else "Pasted YouTube transcript"
+                sources[manual_name] = clean_text(st.session_state.manual_transcript)[:MAX_SOURCE_CHARS]
+            total_items = max(1, len(items))
             for i, item in enumerate(items):
                 try:
                     if isinstance(item, str):
@@ -348,7 +401,7 @@ with tabs[0]:
                     sources[name] = content[:MAX_SOURCE_CHARS]
                 except Exception as exc:
                     errors.append(f"{getattr(item, 'name', item)}: {exc}")
-                progress.progress((i + 1) / max(1, len(items)))
+                progress.progress((i + 1) / total_items)
 
             # Preserve successfully extracted text even if indexing needs to be retried.
             st.session_state.sources = sources
